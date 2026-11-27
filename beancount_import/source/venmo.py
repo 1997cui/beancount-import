@@ -118,7 +118,7 @@ import os
 import collections
 import csv
 import re
-from typing import Dict, Tuple, List, Union, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import dateutil.parser
 from beancount.core.data import Transaction, Posting, Balance, EMPTY_SET, Open
@@ -288,7 +288,8 @@ class VenmoSource(Source):
             if t == 'Standard Transfer':
                 has_transfer = True
                 has_payment = False
-            elif t in ['Charge', 'Payment', 'Merchant Transaction']:
+            elif t in ['Charge', 'Payment', 'Merchant Transaction',
+                       'Refunded transaction']:
                 has_transfer = raw_txn[CSV_FUNDING_SOURCE_KEY] != 'Venmo balance' and raw_txn[CSV_DESTINATION_KEY] != 'Venmo balance'
                 has_payment = True
             else:
@@ -302,12 +303,17 @@ class VenmoSource(Source):
                         results.add_invalid_reference(InvalidSourceReference(len(existing) - num_needed, existing))
                 elif has:
                     txn = make(raw_txn, has_transfer and has_payment)
+                    if txn is None:
+                        results.add_error(
+                            f'Venmo transaction {venmo_id} has no total amount.',
+                            {'filename': raw_txn['filename'], 'lineno': 1})
+                        continue
                     results.add_pending_entry(
                         ImportResult(
                             date=txn.date, entries=[txn], info=get_info(raw_txn)))
         for raw_balance in self.raw_balances:
             start_amount_text = raw_balance[BALANCE_START_BALANCE_KEY]
-            if start_amount_text != 'unknown':
+            if start_amount_text not in ('unknown', ''):
                 start_amount = amount_parsing.parse_amount(start_amount_text)
                 start_date = parse_balance_date(raw_balance[BALANCE_START_DATE_KEY])
                 results.add_pending_entry(
@@ -326,7 +332,7 @@ class VenmoSource(Source):
                         info=get_info(raw_balance),
                     ))
             end_amount_text = raw_balance[BALANCE_END_BALANCE_KEY]
-            if end_amount_text != 'unknown':
+            if end_amount_text not in ('unknown', ''):
                 end_amount = amount_parsing.parse_amount(end_amount_text)
                 end_date = parse_balance_date(raw_balance[BALANCE_END_DATE_KEY]) + datetime.timedelta(days=1)
                 results.add_pending_entry(
@@ -346,10 +352,20 @@ class VenmoSource(Source):
                     ))
         results.add_account(self.assets_account)
 
-    def _make_transaction(self, raw_txn: RawTransaction, link: bool, is_transfer: bool):
-        amount = original_amount = amount_parsing.parse_amount(raw_txn[CSV_AMOUNT_TOTAL_KEY])
+    def _make_transaction(self, raw_txn: RawTransaction, link: bool,
+                          is_transfer: bool) -> Optional[Transaction]:
+        amount_text = raw_txn[CSV_AMOUNT_TOTAL_KEY] or ''
+        original_amount = amount_parsing.parse_amount(amount_text.strip())
+        if original_amount is None:
+            return None
+        amount = original_amount
         txn_type = raw_txn[CSV_TYPE_KEY]
-        is_payment_txn = txn_type in ['Payment', 'Charge', 'Merchant Transaction']
+        is_payment_txn = txn_type in [
+            'Payment', 'Charge', 'Merchant Transaction', 'Refunded transaction'
+        ]
+        # Money moves from From to To, as for a payment (a received refund
+        # comes From the merchant).
+        from_to = txn_type in ['Payment', 'Refunded transaction']
         if is_transfer and is_payment_txn:
             amount = -amount
         txn_time = parse_csv_date(raw_txn[CSV_DATETIME_KEY])
@@ -370,9 +386,9 @@ class VenmoSource(Source):
         payee = 'Venmo'
         if is_payment_txn:
             if original_amount.number > ZERO:
-                payee = assets_posting.meta[VENMO_PAYER_KEY] = raw_txn[CSV_FROM_KEY if txn_type == 'Payment' else CSV_TO_KEY]
+                payee = assets_posting.meta[VENMO_PAYER_KEY] = raw_txn[CSV_FROM_KEY if from_to else CSV_TO_KEY]
             else:
-                payee = assets_posting.meta[VENMO_PAYEE_KEY] = raw_txn[CSV_TO_KEY if txn_type == 'Payment' else CSV_FROM_KEY]
+                payee = assets_posting.meta[VENMO_PAYEE_KEY] = raw_txn[CSV_TO_KEY if from_to else CSV_FROM_KEY]
         if note:
             assets_posting.meta[VENMO_DESCRIPTION_KEY] = note
         if is_transfer:
@@ -403,10 +419,12 @@ class VenmoSource(Source):
         )
 
 
-    def make_transfer_transaction(self, raw_txn: RawTransaction, link: bool):
+    def make_transfer_transaction(
+            self, raw_txn: RawTransaction, link: bool) -> Optional[Transaction]:
         return self._make_transaction(raw_txn, link, True)
 
-    def make_payment_transaction(self, raw_txn: RawTransaction, link: bool):
+    def make_payment_transaction(
+            self, raw_txn: RawTransaction, link: bool) -> Optional[Transaction]:
         return self._make_transaction(raw_txn, link, False)
 
     @property

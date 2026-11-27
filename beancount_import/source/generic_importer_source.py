@@ -1,5 +1,5 @@
 """This module implements a Source Subclass for wrapping
-`beancount.ingest.importer.ImporterProtocol` subclasses importers.
+`beangulp.importer.Importer` or `beangulp.importer.ImporterProtocol` importers.
 The importers are considered athoritative of the account they represent.
 
 The Transaction.narration set by each importer is copied to Posting.meta[source_desc]
@@ -16,12 +16,14 @@ import os
 from glob import glob
 from collections import OrderedDict
 import itertools
-from typing import Hashable, List, Dict, Optional
+from typing import Hashable, List, Dict, Optional, Union
 
-from beancount.core.data import Balance, Transaction, Posting,  Directive
+from beancount.core import interpolate
+from beancount.core.data import Balance, Transaction, Posting, Directive, Options
 from beancount.core.amount import Amount
 from beancount.core.convert import get_weight
-from beangulp.importer import ImporterProtocol
+from beancount.core.number import MISSING
+from beangulp.importer import Importer, ImporterProtocol, Adapter
 from beangulp.cache import get_file
 from beancount.parser.booking_full import convert_costspec_to_cost
 
@@ -36,32 +38,38 @@ class ImporterSource(DescriptionBasedSource):
     def __init__(self,
                  directory: str,
                  account: str,
-                 importer: ImporterProtocol,
+                 importer: Union[Importer, ImporterProtocol],
                  **kwargs) -> None:
         super().__init__(**kwargs)
         self.directory = os.path.expanduser(directory)
-        self.importer = importer
+        # The beangulp `Importer` interface operates on file paths, whereas the
+        # legacy `ImporterProtocol` operates on `_FileMemo` objects. Wrap legacy
+        # importers in `Adapter` so the rest of this class can uniformly use the
+        # `Importer` interface (and so native `beangulp.Importer` subclasses are
+        # supported directly).
+        if isinstance(importer, Importer):
+            self.importer = importer
+        else:
+            self.importer = Adapter(importer)
         self.account = account
 
-        # get _FileMemo object for each file
-        files = [get_file(os.path.abspath(f)) for f in
-                    filter(os.path.isfile,
-                 glob(os.path.join(directory, '**', '*'), recursive=True)
-                           )
-        ]
+        # get the absolute path of each file in the directory
+        all_files = [os.path.abspath(f) for f in
+                     filter(os.path.isfile,
+                            glob(os.path.join(directory, '**', '*'), recursive=True))]
         # filter the valid files for this importer
-        self.files = [f for f in files if self.importer.identify(f)]
+        self.files = [f for f in all_files if self.importer.identify(f)]
 
     @property
     def name(self) -> str:
-        return self.importer.name()
+        return self.importer.name
 
     def prepare(self, journal: 'JournalEditor', results: SourceResults) -> None:
         results.add_account(self.account)
 
         entries = OrderedDict() #type: Dict[Hashable, List[Directive]]
         for f in self.files:
-            f_entries = self.importer.extract(f, existing_entries=journal.entries)
+            f_entries = self.importer.extract(f, journal.entries)
             # collect  all entries in current statement, grouped by hash
             hashed_entries = OrderedDict() #type: Dict[Hashable, Directive]
             for entry in f_entries:
@@ -83,7 +91,8 @@ class ImporterSource(DescriptionBasedSource):
             account_set=set([self.account]),
             get_key_from_posting=_get_key_from_posting,
             get_key_from_raw_entry=self._get_key_from_imported_entry,
-            make_import_result=self._make_import_result,
+            make_import_result=lambda entry: self._make_import_result(
+                entry, journal.options_map),
             results=results)
 
     def _add_description(self, entry: Transaction):
@@ -124,8 +133,10 @@ class ImporterSource(DescriptionBasedSource):
                 source_posting.units,
                 entry.narration)
 
-    def _make_import_result(self, imported_entry:Directive):
-        if isinstance(imported_entry, Transaction): balance_amounts(imported_entry)
+    def _make_import_result(self, imported_entry: Directive,
+                            options_map: Options) -> ImportResult:
+        if isinstance(imported_entry, Transaction):
+            balance_amounts(imported_entry, options_map)
         result = ImportResult(
             date=imported_entry.date, info=get_info(imported_entry), entries=[imported_entry])
         # delete filename since it is used by beancount-import to determine if the
@@ -145,16 +156,23 @@ def get_info(raw_entry: Directive) -> dict:
         line=raw_entry.meta['lineno'],
     )
 
-def balance_amounts(txn:Transaction)-> None:
-    """Add FIXME account for the remaing amount to balance accounts"""
+def balance_amounts(txn: Transaction, options_map: Options) -> None:
+    """Add FIXME postings for residuals outside the journal's tolerances."""
+    if any(posting.units is None or posting.units is MISSING or
+           posting.units.number is MISSING for posting in txn.postings):
+        # Let Beancount interpolate incomplete postings when the entry is booked.
+        return
     inventory = SimpleInventory()
     for posting in txn.postings:
         inventory += get_weight(convert_costspec_to_cost(posting))
-    for currency in inventory:
+    tolerances = interpolate.infer_tolerances(txn.postings, options_map)
+    for currency, number in inventory.items():
+        if abs(number) <= tolerances[currency]:
+            continue
         txn.postings.append(
             Posting(
                 account=FIXME_ACCOUNT,
-                units=Amount(currency=currency, number=-inventory[currency]),
+                units=Amount(currency=currency, number=-number),
                 cost=None,
                 price=None,
                 flag=None,

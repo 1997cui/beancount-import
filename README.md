@@ -20,7 +20,9 @@ each other and with existing transactions.
   automatically avoid duplicates.
 
 - Automatically predicts unknown legs of imported transactions based on a
-  learned classifier (currently decision tree-based).
+  learned classifier: a decision tree by default, or, with
+  `--classifier nearest_neighbor`, a nearest-neighbor classifier that learns
+  from each accepted transaction immediately.
 
 - Sophisticated transaction matching/merging system that can semi-automatically
   combine and reconcile both manually entered and imported transactions from
@@ -138,7 +140,7 @@ The currently supported set of data sources is:
 - [beancount_import.source.ultipro_google](beancount_import/source/ultipro_google.py):
   imports Google employee Ultipro payroll statements.
 - [beancount_import.source.generic_importer_source](beancount_import/source/generic_importer_source.py):
-  imports from `beancount.ingest.importer.ImporterProtocol` subclass Importers. See [beancount's documentation](https://beancount.github.io/docs/importing_external_data.html#the-importing-process) on how to write one and checkout the [examples](examples/) directory for a simple csv importer
+  imports from `beangulp.importer.Importer` (or legacy `beangulp.importer.ImporterProtocol`) subclass Importers. See [beangulp's documentation](https://github.com/beancount/beangulp) on how to write one and checkout the [examples](examples/) directory for a simple csv importer
 
 Refer to the individual data source documentation for details on configuration.
 
@@ -148,6 +150,46 @@ To run Beancount-import, create a Python script that invokes the
 `beancount_import.webserver.main` function.  Refer to the examples
 [fresh](examples/fresh/run.py) and
 [manually_entered](examples/manually_entered/run.py).
+
+## Deterministic preprocessing
+
+Rules can handle routine imports before you review anything: `record` writes an
+entry straight to the journal, `modify` fills in its account but keeps it for
+review, and `ignore` sends it to the ignore journal. Entries no rule matches go
+through the normal web review.
+
+```python
+import re
+from beancount_import.preprocessor import (
+    BasePreprocessor, PreprocessingRule, TransactionRuleMixin)
+
+RULES = [
+    PreprocessingRule(transaction_narration=re.compile('EXAMPLE MARKET'),
+                      target_account='Expenses:Groceries'),
+    PreprocessingRule(transaction_narration=re.compile('EXAMPLE CAFE'),
+                      target_account='Expenses:Dining', action='modify'),
+    PreprocessingRule(transaction_narration=re.compile('CARD VERIFICATION'),
+                      posting_amount='-1.00 USD', action='ignore'),
+]
+
+class Rules(TransactionRuleMixin, BasePreprocessor):
+    def preprocess(self) -> None:
+        self.apply_rules(RULES)
+
+beancount_import.webserver.main(argv, preprocessor=Rules, ...)
+```
+
+Rules are tried in order, and the first match wins. They only apply to
+transactions with two postings, one of them `Expenses:FIXME`. The
+[preprocessor example](examples/preprocessor/) runs these rules on sample data.
+Its README lists every rule criterion and covers custom callbacks for split
+transactions or logic spanning several imports.
+
+For rules-only callers, set `build_classifier=False` in the launch configuration
+(or the reconciler options). Source loading, matching, and preprocessing still
+run, while classifier training, indexing, and cache loading are skipped.
+Remaining unknown accounts stay `Expenses:FIXME`. Classification stays enabled
+by default.
 
 ## Errors
 
@@ -203,6 +245,39 @@ several ways to correct any incorrectly-predicted accounts:
    then accept this entry, the transaction including these FIXME accounts will
    be added to your journal, and the next time you start Beancount-import the
    transaction will be treated as a pending entry.
+
+## Choosing the account classifier
+
+Two classifiers are available for predicting unknown accounts:
+ - `decision_tree` (the default) is trained when Beancount-import starts, or
+   loaded from `classifier_cache`, and only learns from newly accepted
+   transactions when you click `Retrain`.
+ - `nearest_neighbor` predicts from the most similar past postings, favoring
+   recent ones, and learns from each accepted transaction immediately.  It
+   tends to need fewer corrections, especially for payees you have booked
+   differently over time.  With `classifier_cache` set, it caches a small
+   learned model, retrained automatically when it is over 30 days old or the
+   journal has grown by more than 5%.
+
+With `nearest_neighbor`, account predictions below a 70% vote share have a
+dashed amber outline and a percentage badge. Hover over a prediction to see
+its vote share. This score describes the weighted neighbor vote, including
+item smoothing; it is not a probability that the account is correct. The
+indicator disappears when you change the predicted account. The default
+decision tree does not display these scores or indicators.
+
+To use `nearest_neighbor`, pass it to `beancount_import.webserver.main` in your
+script:
+
+```python
+beancount_import.webserver.main(
+    argv,
+    journal_input=...,
+    data_sources=data_sources,
+    classifier_cache=os.path.join(journal_dir, 'classifier_cache'),
+    classifier='nearest_neighbor',
+)
+```
 
 ## Viewing associated source data
 

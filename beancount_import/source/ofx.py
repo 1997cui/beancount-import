@@ -30,6 +30,8 @@ manually download OFX-format statements and place them in a directory.
 Duplicate transactions, as determined by the FITID field, are automatically
 excluded.  Therefore, if downloading manually, you should just ensure that there
 are no gaps in the date ranges selected; overlap will not cause any problems.
+If bank transactions in one statement reuse a FITID on the same date with
+different amounts, the importer reports the skipped transaction as an error.
 
 Specifying the source to beancount_import
 =========================================
@@ -439,6 +441,13 @@ from ..matching import FIXME_ACCOUNT, CHECK_KEY
 from ..training import ExampleKeyValuePairs
 
 
+def parse_ofx_decimal(value: str) -> Decimal:
+    """Parses an OFX amount, where the decimal mark may be a comma ("-34,51")."""
+    if '.' not in value:
+        value = value.replace(',', '.')
+    return D(value)
+
+
 # find_child and parse_ofx_time were derived from implementation in beancount/ingest/importers/ofx.py{,test}
 # Copyright (C) 2016  Martin Blais
 # GNU GPLv2
@@ -545,7 +554,7 @@ DESC_KEY = 'desc'
 
 OFX_FEATURE_KEYS = [OFX_TYPE_KEY, OFX_TYPE_TRANSFER_KEY, OFX_MEMO_KEY, OFX_NAME_KEY]
 
-cache_version_number = 4
+cache_version_number = 6
 
 valid_account_types = frozenset([
     'cash_only',
@@ -643,10 +652,14 @@ class ParsedOfxStatement(object):
         account_id = self.account_id = find_child(stmtrs, 'acctid')
         self.broker_id = find_child(stmtrs, 'brokerid') or ''
 
-        self.currency = find_child(stmtrs, 'curdef')
+        currency = stmtrs.find('curdef')
+        currency_text = currency.contents[0] if currency is not None and currency.contents else None
+        self.currency = currency_text.strip() if isinstance(currency_text, str) else None
         raw_transactions = self.raw_transactions = []
         raw_balance_entries = self.raw_balance_entries = []
         raw_cash_balance_entries = self.raw_cash_balance_entries = []
+        self.fitid_conflicts: List[Tuple[str, Optional[int]]] = []
+        bank_amounts: Dict[Tuple[datetime.date, str], Decimal] = {}
 
         # Set of (date, uniqueid) pairs where there were transactions.
 
@@ -657,6 +670,8 @@ class ParsedOfxStatement(object):
         cash_activity_dates = self.cash_activity_dates = set()
 
         self.ofx_id = account_ofx_id = (org, self.broker_id, account_id)
+        if not self.currency:
+            return
 
         for invtranlist in stmtrs.find_all(re.compile('invtranlist|banktranlist')):
             for tran in invtranlist.find_all(
@@ -676,17 +691,30 @@ class ParsedOfxStatement(object):
                     security_activity_dates.add((date, uniqueid))
                 cash_activity_dates.add(date)
 
+                trantype = tran.name.upper()
+                bank_amount = find_child(tran, 'trnamt', parse_ofx_decimal) if trantype == 'STMTTRN' else None
+                if fitid and bank_amount is not None:
+                    first_amount = bank_amounts.setdefault((date, fitid), bank_amount)
+                    if bank_amount != first_amount:
+                        self.fitid_conflicts.append((
+                            f'Skipped OFX transaction on {date} with FITID {fitid!r}: '
+                            f'{bank_amount} {self.currency} conflicts with '
+                            f'{first_amount} {self.currency} in the same statement.',
+                            tran.sourceline,
+                        ))
+
                 if full_fitid in seen_fitids:
                     continue
                 seen_fitids.add(full_fitid)
 
-                trantype = tran.name.upper()
-                if trantype == 'INVBANKTRAN' or trantype == 'STMTTRN':
-                    total = find_child(tran, 'trnamt', D)
+                if trantype == 'STMTTRN':
+                    total = bank_amount
+                elif trantype == 'INVBANKTRAN':
+                    total = find_child(tran, 'trnamt', parse_ofx_decimal)
                 else:
-                    total = find_child(tran, 'total', D)
-                units = find_child(tran, 'units', D)
-                unitprice = find_child(tran, 'unitprice', D)
+                    total = find_child(tran, 'total', parse_ofx_decimal)
+                units = find_child(tran, 'units', parse_ofx_decimal)
+                unitprice = find_child(tran, 'unitprice', parse_ofx_decimal)
                 if units and total and unitprice:
                     error_ratio = abs(units * unitprice / total)
                     if error_ratio > UNITPRICE_ERROR_UPPER_BOUND or error_ratio < UNITPRICE_ERROR_LOWER_BOUND:
@@ -698,7 +726,7 @@ class ParsedOfxStatement(object):
                             f"Transaction [{id_type} {unique_id}]: Mismatch between UNITS * UNITPRICE = {units_x_unitprice:.2f} and TOTAL = {total:.2f}. Inferring price: {unitprice:.3f}")
 
                 opttrantype = None
-                shares_per_contract = find_child(tran, 'shperctrct', D)
+                shares_per_contract = find_child(tran, 'shperctrct', parse_ofx_decimal)
                 if trantype == 'BUYOPT':
                     opttrantype = find_child(tran, 'optbuytype')
                 elif trantype == 'SELLOPT':
@@ -718,8 +746,8 @@ class ParsedOfxStatement(object):
                     units=units,
                     unitprice=unitprice,
                     tferaction=find_child(tran, 'tferaction'),
-                    fees=find_child(tran, 'fees', D),
-                    commission=find_child(tran, 'commission', D),
+                    fees=find_child(tran, 'fees', parse_ofx_decimal),
+                    commission=find_child(tran, 'commission', parse_ofx_decimal),
                     checknum=find_child(tran, 'checknum'),
                     opttradetype=opttrantype,
                     optsharesperctrct=shares_per_contract,
@@ -727,11 +755,11 @@ class ParsedOfxStatement(object):
                 raw_transactions.append(raw)
 
         for inv_bal in stmtrs.find_all('invbal'):
-            availcash = find_child(inv_bal, 'availcash', D)
+            availcash = find_child(inv_bal, 'availcash', parse_ofx_decimal)
             self.availcash = availcash
 
             for bal in inv_bal.find_all('bal'):
-                if find_child(bal, 'value', D) == availcash:
+                if find_child(bal, 'value', parse_ofx_decimal) == availcash:
                     date = find_child(bal, 'dtasof', parse_ofx_time)
                     if date is not None:
                         date = date.date()
@@ -744,8 +772,13 @@ class ParsedOfxStatement(object):
             bal_amount_str = find_child(bal, 'balamt')
             if not bal_amount_str.strip():
                 continue
-            bal_amount = D(bal_amount_str)
-            date = find_child(bal, 'dtasof', parse_ofx_time).date()
+            bal_amount = parse_ofx_decimal(bal_amount_str)
+            as_of = find_child(bal, 'dtasof', parse_ofx_time)
+            date = as_of.date()
+            # Beancount asserts at the start of a day. Treat a ledger
+            # snapshot in the written day's final second as its close.
+            if as_of.time() == datetime.time(23, 59, 59):
+                date += datetime.timedelta(days=1)
             raw_cash_balance_entries.append(
                 RawCashBalanceEntry(
                     date=date, number=bal_amount, filename=filename))
@@ -753,9 +786,9 @@ class ParsedOfxStatement(object):
         for invposlist in stmtrs.find_all('invposlist'):
             for invpos in invposlist.find_all('invpos'):
                 time_str = find_child(invpos, 'dtpriceasof')
-                units = find_child(invpos, 'units', D)
-                unitprice = find_child(invpos, 'unitprice', D)
-                mktval = find_child(invpos, 'mktval', D)
+                units = find_child(invpos, 'units', parse_ofx_decimal)
+                unitprice = find_child(invpos, 'unitprice', parse_ofx_decimal)
+                mktval = find_child(invpos, 'mktval', parse_ofx_decimal)
                 tolerance = None
                 if mktval and mktval > 0:
                     error_ratio = units*unitprice/mktval
@@ -784,13 +817,20 @@ class ParsedOfxStatement(object):
                         tolerance=tolerance))
 
     def get_entries(self, prepare_state):
-        account = prepare_state.ofx_id_to_account.get(self.ofx_id)
         results = prepare_state.results
+        if not self.currency:
+            results.add_error('OFX statement has no CURDEF currency.',
+                              {'filename': self.filename, 'lineno': 0})
+            return
+        account = prepare_state.ofx_id_to_account.get(self.ofx_id)
         if account is None:
             results.add_warning(
                 'No account matching OFX ORG, BROKERID, ACCTID triplet: %r.  Known accounts: %r' %
                 (self.ofx_id, prepare_state.ofx_id_to_account.keys()))
             return
+
+        for message, line in self.fitid_conflicts:
+            results.add_error(message, {'filename': self.filename, 'lineno': line})
 
         account_type = account.meta.get('ofx_account_type')
         if account_type not in valid_account_types:
@@ -1272,6 +1312,22 @@ class ParsedOfxStatement(object):
                         info=get_info(raw)))
 
 
+def decode_ofx(contents: bytes) -> str:
+    """Decodes an OFX file as UTF-8 or, failing that, Windows-1252.
+
+    Given bytes, BeautifulSoup guesses the encoding, and guesses wrong for
+    some ordinary files: signed zero amounts such as
+    `<MARGINBALANCE>+00000000000.00` look like UTF-7 escapes, and a few
+    Windows-1252 accented letters can be taken for another 8-bit encoding.
+    OFX 1.x files declare CHARSET:1252 (a superset of ASCII) and OFX 2.x
+    files are UTF-8; UTF-8 decoding fails on non-ASCII Windows-1252 text.
+    """
+    try:
+        return contents.decode('utf-8')
+    except UnicodeDecodeError:
+        return contents.decode('cp1252', errors='replace')
+
+
 class ParsedOfxFile(object):
     def __init__(self, seen_fitids, filename):
         self.filename = filename
@@ -1279,8 +1335,7 @@ class ParsedOfxFile(object):
 
         with open(filename, 'rb') as f:
             contents = f.read()
-        # A byte string passed to BeautifulSoup is assumed to be UTF-8
-        soup = bs4.BeautifulSoup(contents, 'html.parser')
+        soup = bs4.BeautifulSoup(decode_ofx(contents), 'html.parser')
 
         # Get the description of securities used in this file.
         securities_map = {s.uniqueid: s for s in get_securities(soup)}
@@ -1479,13 +1534,14 @@ class OfxSource(Source):
                     version = cache_data['version']
                     if version != cache_version_number:
                         raise RuntimeError('invalid version')
-                    cached_ofx_filenames.update(
-                        s.filename for s in cache_data['parsed_files'])
-                    if not cached_ofx_filenames.issubset(set(ofx_filenames)):
+                    parsed_files = list(cache_data['parsed_files'])
+                    filenames = {s.filename for s in parsed_files}
+                    source_fitids = set(cache_data['source_fitids'])
+                    if not filenames.issubset(set(ofx_filenames)):
                         raise RuntimeError('filenames are not subset')
-                    parsed_files = cache_data['parsed_files']
-                    self.source_fitids.update(cache_data['source_fitids'])
-                    self.parsed_files.extend(parsed_files)
+                    self.parsed_files = parsed_files
+                    self.source_fitids = source_fitids
+                    cached_ofx_filenames = filenames
             except:
                 import traceback
                 traceback.print_exc()

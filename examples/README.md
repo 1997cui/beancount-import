@@ -10,3 +10,6 @@ Examples:
   - `fresh`: Example of importing transactions starting with an empty journal.
   - `manually_entered`: Example of importing transactions corresponding to
     existing, manually-entered transactions.
+
+  - `preprocessor`: Use rules to record, modify, or ignore routine imports,
+    leaving the rest for normal review.

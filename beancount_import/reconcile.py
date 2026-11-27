@@ -1,10 +1,11 @@
 import collections
 import datetime
+import gc
 import re
-from typing import List, Optional, Union, Callable, Dict, Mapping, Tuple, Any, Iterable, Set, NamedTuple
+from typing import List, Optional, Union, Callable, Dict, Mapping, Tuple, Any, Iterable, Set, NamedTuple, TYPE_CHECKING
 import argparse
 import os
-import tempfile
+import atomicwrites
 import hashlib
 import string
 import random
@@ -18,16 +19,40 @@ import beancount.parser.printer
 from . import training
 from . import matching
 from . import journal_editor
-from .source import ImportResult, load_source, SourceResults, Source, LogFunction, AssociatedData, InvalidSourceReference, invalid_source_reference_sort_key
+from .source import ImportResult, load_source, SourceResults, Source, LogFunction, AssociatedData, InvalidSourceReference, invalid_source_reference_sort_key, get_latest_valid_balance_dates
 from .posting_date import get_posting_date
 
 from .thread_helpers import call_in_new_thread
 
 from .matching import FIXME_ACCOUNT, is_unknown_account, CLEARED_KEY
 
+if TYPE_CHECKING:
+    from . import classifier as nn_classifier
+
 display_prediction_explanation = False
 
 classifier_cache_version_number = 1
+
+# Values of the `classifier` option.
+DECISION_TREE = 'decision_tree'
+NEAREST_NEIGHBOR = 'nearest_neighbor'
+CLASSIFIERS = (DECISION_TREE, NEAREST_NEIGHBOR)
+
+# The nearest-neighbor classifier caches only its encoder, under a different
+# version so that switching classifiers retrains rather than misreads the
+# cache.
+nearest_neighbor_cache_version_number = 'nearest_neighbor-1'
+
+# The encoder is retrained when the cached one is older than this, or was
+# trained on noticeably fewer examples than the journal now has.  The
+# nearest-neighbor index itself is always rebuilt from the journal.
+ENCODER_MAX_AGE_DAYS = 30
+ENCODER_MAX_GROWTH = 1.05
+
+# Weight of the transaction-wide average when the nearest-neighbor classifier
+# predicts several items of one transaction (e.g. an Amazon order)
+# individually.
+ITEM_SMOOTHING = 0.3
 
 PendingEntry = NamedTuple('PendingEntry', [
     ('date', datetime.date),
@@ -165,8 +190,8 @@ def get_prediction_explanation(classifier, features: Dict[str, bool]):
 
 AccountSubstitution = collections.namedtuple('AccountSubstitution', [
     'unique_name', 'account_name', 'group_number', 'unknown_account_name',
-    'predicted_account_name'
-])
+    'predicted_account_name', 'prediction_confidence'
+], defaults=[None])
 
 
 class Candidate(object):
@@ -343,7 +368,8 @@ def stage_missing_accounts(stage, entry_file_selector, account_map=None):
         open_entry = Open(
             date=date,
             account=account,
-            currencies=sorted(list(currencies)),
+            # Unbooked importer entries may have an unspecified currency.
+            currencies=sorted(c for c in currencies if isinstance(c, str)),
             meta=None,
             booking=None)
         stage.add_entry(open_entry, entry_file_selector(open_entry))
@@ -369,8 +395,21 @@ class LoadedReconciler(object):
     def __init__(self, reconciler, sources=None, classifier=None) -> None:
         self.reconciler = reconciler
         reconciler.log_status('Loading journal')
-        self.editor = journal_editor.JournalEditor(reconciler.journal_path,
-                                                   reconciler.ignore_path)
+        # Objects frozen by a previous load (see below) are never collected,
+        # so on reload unfreeze them and collect the previous load's cyclic
+        # garbage before freezing again.
+        gc.unfreeze()
+        gc.collect()
+        self.editor = journal_editor.JournalEditor(
+            reconciler.journal_path,
+            reconciler.ignore_path,
+            cache_path=reconciler.options.get('journal_cache'))
+        # The journal stays alive for the whole load, but each full
+        # collection would still traverse all of it.  Loading sources
+        # (e.g. parsing OFX files) allocates millions of short-lived
+        # objects and triggers many collections, so exclude the journal
+        # from them.
+        gc.freeze()
         self.errors = [('error', e[1], e[0]) for e in self.editor.errors]
 
         if sources is not None:
@@ -389,6 +428,8 @@ class LoadedReconciler(object):
         # Set of ids of transactions pending import.  Used to determine whether a transaction found
         # in the posting_db is an existing or pending transaction.
         self.pending_transaction_ids = set()  # type: Set[int]
+        # Modified journal entries are reserved for their pending replacement.
+        self._pending_entry_originals = {}  # type: Dict[int, Entries]
 
         self.balance_entries = dict(
         )  # type: Dict[Tuple[datetime.date, str, str], Decimal]
@@ -396,6 +437,9 @@ class LoadedReconciler(object):
         all_source_results = self._prepare_sources()
         self._preprocess_entries()
         self._match_sources(all_source_results)
+        Preprocessor = self.reconciler.options.get('preprocessor')
+        if Preprocessor:
+            Preprocessor(self)
         all_skip_accounts = set()
         for src in all_source_results:
             all_skip_accounts.update(src.skip_training_accounts)
@@ -407,9 +451,18 @@ class LoadedReconciler(object):
             skip_accounts=all_skip_accounts,
         )
         self.training_examples = training.TrainingExamples()
+        self._num_indexed_examples = 0
+        self._use_nearest_neighbor = reconciler.options.get(
+            'classifier', DECISION_TREE) == NEAREST_NEIGHBOR
+        self.classifier = classifier  # type: Any
+        if not reconciler.options.get('build_classifier', True):
+            self.classifier = None
+            return
+        if self._use_nearest_neighbor:
+            self._init_nearest_neighbor_classifier(classifier)
+            return
         self._extract_training_examples(self.editor.entries)
 
-        self.classifier = classifier
         if self.classifier is None:
             classifier_cache_path = self.reconciler.options['classifier_cache']
             if classifier_cache_path is not None and os.path.exists(
@@ -429,9 +482,48 @@ class LoadedReconciler(object):
         if self.classifier is None:
             self._maybe_train_classifier()
 
+    def _init_nearest_neighbor_classifier(self, previous_classifier) -> None:
+        # Imported here so that the decision tree does not pay for it.
+        from . import classifier as nn_classifier
+        # A previous LoadedReconciler's classifier (on journal reload)
+        # contributes its encoder and the vectors of examples that did not
+        # change; the index is rebuilt from the journal.
+        self.classifier = nn_classifier.NearestNeighborClassifier()
+        if previous_classifier is not None:
+            self.classifier.reuse_vectors_of(previous_classifier)
+        self._extract_training_examples(self.editor.entries)
+        encoder = (previous_classifier.encoder
+                   if previous_classifier is not None else None)
+        if encoder is None:
+            encoder = self._load_cached_encoder()
+        if encoder is None:
+            self._train_encoder()
+        else:
+            self.classifier.set_encoder(encoder)
+        # Index (and embed) all examples in this loading thread, so the first
+        # prediction in the UI does not stall.
+        self.classifier.prepare()
+
     def _extract_training_examples(self, entries: Entries) -> None:
+        if not self.reconciler.options.get('build_classifier', True):
+            return
         self._feature_extractor.extract_examples(entries,
                                                  self.training_examples)
+        if self._use_nearest_neighbor:
+            self._index_training_examples()
+
+    def _index_training_examples(self) -> None:
+        """Adds examples not yet in the nearest-neighbor classifier, so that
+        accepted transactions inform the very next prediction."""
+        classifier = self.classifier
+        examples = self.training_examples.training_examples
+        for example, target in examples[self._num_indexed_examples:]:
+            if target == FIXME_ACCOUNT:
+                continue
+            classifier.add(
+                example, target,
+                kind=self._feature_extractor.get_example_kind(example))
+        self._num_indexed_examples = len(examples)
 
     def _load_sources(self):
         sources = self.sources = [
@@ -458,13 +550,66 @@ class LoadedReconciler(object):
         return source.is_posting_cleared(posting)
 
     def retrain(self):
-        self._maybe_train_classifier()
+        if not self.reconciler.options.get('build_classifier', True):
+            return self
+        if self._use_nearest_neighbor:
+            self._train_encoder()
+            self.classifier.prepare()
+        else:
+            self._maybe_train_classifier()
         return self
+
+    def _load_cached_encoder(self) -> Optional['nn_classifier.TripletEncoder']:
+        cache_path = self.reconciler.options['classifier_cache']
+        if cache_path is None or not os.path.exists(cache_path):
+            return None
+        try:
+            with open(cache_path, 'rb') as cache_f:
+                cache_data = pickle.load(cache_f)
+            if not isinstance(cache_data, dict) or cache_data.get(
+                    'version') != nearest_neighbor_cache_version_number:
+                return None
+            age = (datetime.date.today() - cache_data['trained_date']).days
+            growth = len(self.classifier) / max(1, cache_data['num_examples'])
+            if age > ENCODER_MAX_AGE_DAYS or growth > ENCODER_MAX_GROWTH:
+                return None
+            return cache_data['encoder']
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            print('Not using classifier cache due to above error')
+            return None
+
+    def _train_encoder(self) -> None:
+        classifier = self.classifier
+        num_examples = len(classifier)
+        if num_examples == 0:
+            return
+        self.reconciler.log_status(
+            'Training classifier with %d examples' % num_examples)
+        classifier.fit_encoder()
+        self.reconciler.log_status(
+            'Trained classifier with %d examples.' % num_examples)
+        self._write_classifier_cache({
+            'version': nearest_neighbor_cache_version_number,
+            'encoder': classifier.encoder,
+            'trained_date': datetime.date.today(),
+            'num_examples': num_examples,
+        })
+
+    def _write_classifier_cache(self, cache_data: dict) -> None:
+        classifier_cache_path = self.reconciler.options['classifier_cache']
+        if classifier_cache_path is None:
+            return
+        with atomicwrites.atomic_write(
+                classifier_cache_path, mode='wb', overwrite=True) as cache_f:
+            pickle.dump(cache_data, cache_f)
 
     def _maybe_train_classifier(self):
         training_examples = [
-            x for x in self.training_examples.training_examples
-            if x[1] != FIXME_ACCOUNT
+            (training.get_features(example), target)
+            for example, target in self.training_examples.training_examples
+            if target != FIXME_ACCOUNT
         ]
         if len(training_examples) > 0:
             self.reconciler.log_status(
@@ -473,31 +618,14 @@ class LoadedReconciler(object):
             import sklearn.tree
 
             self.classifier = nltk.classify.scikitlearn.SklearnClassifier(
-                estimator=sklearn.tree.DecisionTreeClassifier())
+                estimator=sklearn.tree.DecisionTreeClassifier(random_state=0))
             self.classifier.train(training_examples)
             self.reconciler.log_status(
                 'Trained classifier with %d examples.' % len(training_examples))
-            classifier_cache_path = self.reconciler.options['classifier_cache']
-            if classifier_cache_path is None:
-                return
-            renamed = False
-            cache_data = {
+            self._write_classifier_cache({
                 'version': classifier_cache_version_number,
                 'classifier': self.classifier
-            }
-            with tempfile.NamedTemporaryFile(
-                    mode='wb',
-                    dir=os.path.dirname(classifier_cache_path),
-                    prefix='.' + os.path.basename(classifier_cache_path),
-                    suffix='.tmp',
-                    delete=False) as cache_f:
-                try:
-                    pickle.dump(cache_data, cache_f)
-                    os.rename(cache_f.name, classifier_cache_path)
-                    renamed = True
-                finally:
-                    if not renamed:
-                        os.remove(cache_f.name)
+            })
             # sklearn.tree.export_graphviz(self.classifier._clf,
             #                              feature_names=self.classifier._vectorizer.get_feature_names(),
             #                              class_names=self.classifier._encoder.classes_,
@@ -515,8 +643,16 @@ class LoadedReconciler(object):
         invalid_references = [
         ]  # type: List[Tuple[Source, InvalidSourceReference]]
         all_source_results = []  # type: List[SourceResults]
+        latest_valid_balance_dates = None
+        if self.reconciler.options.get('skip_superseded_balances'):
+            # Only the journal itself: ignored balances do not hold.
+            latest_valid_balance_dates = get_latest_valid_balance_dates(
+                self.editor.entries, self.editor.errors)
         for source in self.sources:
             source_results = SourceResults()
+            if latest_valid_balance_dates:
+                source_results.set_latest_valid_balance_dates(
+                    latest_valid_balance_dates)
             source.prepare(self.editor, source_results)
             for account in source_results.accounts:
                 self.account_source_map[account] = source
@@ -692,10 +828,32 @@ class LoadedReconciler(object):
     def num_pending(self) -> int:
         return len(self.pending_data)
 
+    def _predict_scores(
+            self, prediction_input: Optional[training.PredictionInput]
+    ) -> Dict[str, float]:
+        """Account -> share of the nearest-neighbor vote, or {}."""
+        if prediction_input is None or self.classifier is None:
+            return {}
+        return self.classifier.predict_scores(
+            prediction_input,
+            kind=self._feature_extractor.get_example_kind(prediction_input))
+
     def predict_account(
             self, prediction_input: Optional[training.PredictionInput]) -> str:
         if self.classifier is None or prediction_input is None:
             return FIXME_ACCOUNT
+        if self._use_nearest_neighbor:
+            scores = self._predict_scores(prediction_input)
+            if not scores:
+                return FIXME_ACCOUNT
+            predicted_account = max(scores, key=scores.__getitem__)
+            if display_prediction_explanation:
+                print(prediction_input)
+                for account, score in sorted(
+                        scores.items(), key=lambda x: -x[1])[:5]:
+                    print('  %.3f %s' % (score, account))
+                print('predicted account = %r' % (predicted_account, ))
+            return predicted_account
         features = training.get_features(prediction_input)
         explanation = get_prediction_explanation(self.classifier, features)
         predicted_account = self.classifier.classify(features)
@@ -704,8 +862,18 @@ class LoadedReconciler(object):
             print('predicted account = %r' % (predicted_account, ))
         return predicted_account
 
-    def _get_generic_stage(self, entries: Entries):
+    def _get_pending_entry_originals(self, entry: PendingEntry) -> Entries:
+        originals = self._pending_entry_originals.get(id(entry))
+        if originals is not None:
+            return originals
+        return [directive for directive in entry.entries
+                if id(directive) not in self.pending_transaction_ids
+                and any(directive is existing for existing in self.editor.entries)]
+
+    def _get_generic_stage(self, entries: Entries, original_entries: Entries = ()):
         stage = self.editor.stage_changes()
+        for entry in original_entries:
+            stage.remove_entry(entry)
         for entry in entries:
             output_filename = self.reconciler.entry_file_selector(entry)
             stage.add_entry(entry, output_filename)
@@ -728,22 +896,101 @@ class LoadedReconciler(object):
 
     def _get_unknown_account_predictions(self,
                                          transaction: Transaction) -> List[str]:
-        group_prediction_inputs = self._feature_extractor.extract_unknown_account_group_features(
-            transaction)
-        group_predictions = [
-            self.predict_account(prediction_input)
-            for prediction_input in group_prediction_inputs
-        ]
+        return [account for account, _ in self._predict_unknown_accounts(transaction)]
+
+    def _predict_unknown_accounts(
+            self, transaction: Transaction
+    ) -> List[Tuple[str, Optional[float]]]:
+        """Return each unknown posting's account and optional NN vote share.
+
+        Confidence follows the final per-item scores, including smoothing;
+        non-item adjustments inherit the largest item's prediction and score.
+        The decision-tree path has no nearest-neighbor confidence score.
+        """
+        if not self._use_nearest_neighbor:
+            group_inputs = self._feature_extractor.extract_unknown_account_group_features(
+                transaction)
+            group_predictions = [self.predict_account(item) for item in group_inputs]
+            group_numbers = training.get_unknown_account_group_numbers(transaction)
+            return [(group_predictions[group], None) for group in group_numbers]
+        extractor = self._feature_extractor
         group_numbers = training.get_unknown_account_group_numbers(transaction)
-        return [
-            group_predictions[group_number] for group_number in group_numbers
+        group_inputs = extractor.extract_unknown_account_group_features(
+            transaction)
+        posting_inputs = extractor.extract_unknown_account_posting_features(
+            transaction)
+        postings = training.get_unknown_account_postings(transaction)
+        members = collections.defaultdict(
+            list)  # type: Dict[int, List[int]]
+        for i, group_number in enumerate(group_numbers):
+            members[group_number].append(i)
+
+        itemized = [
+            i for indices in members.values()
+            if sum(posting_inputs[i] is not None for i in indices) >= 2
+            for i in indices if posting_inputs[i] is not None
         ]
+        scores = {i: self._predict_scores(posting_inputs[i]) for i in itemized}
+        if len(itemized) >= 2 and ITEM_SMOOTHING:
+            mean = collections.defaultdict(float)  # type: Dict[str, float]
+            for i in itemized:
+                for account, score in scores[i].items():
+                    mean[account] += score / len(itemized)
+            for i in itemized:
+                blended = collections.defaultdict(
+                    float)  # type: Dict[str, float]
+                for account, score in scores[i].items():
+                    blended[account] = (1 - ITEM_SMOOTHING) * score
+                for account, score in mean.items():
+                    blended[account] += ITEM_SMOOTHING * score
+                scores[i] = blended
+
+        def amount(i: int) -> Decimal:
+            units = postings[i].units
+            if units is None or units is MISSING or units.number is None:
+                return ZERO
+            return abs(units.number)
+
+        def best(scores: Dict[str, float]) -> Tuple[str, Optional[float]]:
+            if not scores:
+                return FIXME_ACCOUNT, None
+            account = max(scores, key=scores.__getitem__)
+            return account, scores[account]
+
+        predictions = [(FIXME_ACCOUNT, None)] * len(
+            group_numbers)  # type: List[Tuple[str, Optional[float]]]
+        for group_number, indices in members.items():
+            items = [i for i in indices if i in scores]
+            if not items:
+                predicted = best(self._predict_scores(group_inputs[group_number]))
+                for i in indices:
+                    predictions[i] = predicted
+                continue
+            for i in items:
+                predictions[i] = best(scores[i])
+            largest = max(items, key=amount)
+            for i in indices:
+                if i not in scores:
+                    predictions[i] = predictions[largest]
+        return predictions
 
     def _make_candidate_with_substitutions(self,
                                            transaction: Transaction,
                                            used_transactions: List[Transaction],
                                            predicted_accounts: List[str],
-                                           changes: dict = {}):
+                                           changes: dict = {},
+                                           predicted_confidences: Optional[
+                                               List[Optional[float]]] = None):
+        if self._pending_entry_originals:
+            used_transactions = list(used_transactions)
+            used_ids = {id(transaction) for transaction in used_transactions}
+            for pending in self.pending_data:
+                originals = self._pending_entry_originals.get(id(pending), ())
+                if any(id(entry) in used_ids for entry in pending.entries):
+                    for original in originals:
+                        if isinstance(original, Transaction) and id(original) not in used_ids:
+                            used_transactions.append(original)
+                            used_ids.add(id(original))
         assert isinstance(changes, dict)
         new_accounts = changes.get('accounts')
         if new_accounts is None:
@@ -760,16 +1007,21 @@ class LoadedReconciler(object):
         }
         group_numbers = training.get_unknown_account_group_numbers(transaction)
         unknown_names = training.get_unknown_account_names(transaction)
+        confidences = (predicted_confidences if predicted_confidences is not None
+                       else [None] * len(predicted_accounts))
+        assert len(confidences) == len(predicted_accounts)
         substitutions = [
             AccountSubstitution(
                 unique_name=unique_id,
                 account_name=new_account,
                 group_number=group_number,
                 unknown_account_name=unknown_account,
-                predicted_account_name=predicted_account)
+                predicted_account_name=predicted_account,
+                prediction_confidence=confidence)
             for unique_id, new_account, group_number, unknown_account,
-            predicted_account in zip(unique_ids, new_accounts, group_numbers,
-                                     unknown_names, predicted_accounts)
+            predicted_account, confidence in zip(
+                unique_ids, new_accounts, group_numbers, unknown_names,
+                predicted_accounts, confidences)
         ]
 
         def substitute(changes: dict):
@@ -777,7 +1029,8 @@ class LoadedReconciler(object):
                 transaction,
                 used_transactions,
                 changes=changes,
-                predicted_accounts=predicted_accounts)
+                predicted_accounts=predicted_accounts,
+                predicted_confidences=predicted_confidences)
 
         new_transaction = _replace_transaction_properties(transaction, changes)
         real_transaction = _get_transaction_with_substitutions(
@@ -831,14 +1084,23 @@ class LoadedReconciler(object):
                 next_entry, posting_db=self.posting_db)
             # Always include the original transaction.
             match_results.append((next_entry, [next_entry]))
+            # A modified journal entry with several directives must be accepted
+            # as a whole, rather than losing directives through a partial match.
+            grouped_entry_ids = {
+                id(entry) for pending in self.pending_data
+                if id(pending) in self._pending_entry_originals
+                and len(pending.entries) != 1
+                for entry in pending.entries} if self._pending_entry_originals else set()
             for transaction, used_transactions in match_results:
-                predicted_accounts = self._get_unknown_account_predictions(
-                    transaction)
+                if any(id(entry) in grouped_entry_ids for entry in used_transactions):
+                    continue
+                predictions = self._predict_unknown_accounts(transaction)
                 candidates.append(
                     self._make_candidate_with_substitutions(
                         transaction,
                         used_transactions,
-                        predicted_accounts=predicted_accounts))
+                        predicted_accounts=[account for account, _ in predictions],
+                        predicted_confidences=[score for _, score in predictions]))
             result = Candidates(
                 candidates=candidates,
                 date=next_entry.date,
@@ -847,15 +1109,16 @@ class LoadedReconciler(object):
                 sources=self.sources,
             )
         else:
-            assert next_pending.source is not None
-            stage = self._get_generic_stage(next_pending.entries)
+            originals = self._get_pending_entry_originals(next_pending)
+            stage = self._get_generic_stage(next_pending.entries, originals)
             result = Candidates(
                 candidates=[
                     Candidate(
                         staged_changes=stage,
                         staged_changes_with_unique_account_names=stage,
                         used_import_results=[next_pending],
-                        used_transactions=[])
+                        used_transactions=[entry for entry in originals
+                                           if isinstance(entry, Transaction)])
                 ],
                 date=next_pending.date,
                 pending_data=self.pending_data,
@@ -897,23 +1160,51 @@ class LoadedReconciler(object):
         if ignore:
             staged_changes = staged_changes.make_with_new_output_filename(
                 ignored_path)
+        used_import_result_ids = {id(entry) for entry in candidate.used_import_results}
+        consumed_pending = []  # type: List[PendingEntry]
+        remaining_pending = []  # type: List[PendingEntry]
+        for pending in self.pending_data:
+            remaining = ([] if id(pending) in used_import_result_ids else
+                         [entry for entry in pending.entries
+                          if id(entry) not in used_import_result_ids])
+            if len(remaining) == len(pending.entries):
+                remaining_pending.append(pending)
+                continue
+            if remaining and id(pending) in self._pending_entry_originals:
+                raise ValueError('Cannot partially accept a journal-backed replacement')
+            consumed_pending.append(pending)
+            if remaining:
+                remaining_pending.append(make_pending_entry(
+                    ImportResult(date=min(entry.date for entry in remaining),
+                                 entries=remaining, info=pending.info),
+                    pending.source))
         result = staged_changes.apply()
         old_entries = result.old_entries
         new_entries = result.new_entries
 
+        reserved_ids = {id(entry) for originals in self._pending_entry_originals.values()
+                        for entry in originals}
         for entry in old_entries:
-            if isinstance(entry, Transaction):
+            if isinstance(entry, Transaction) and id(entry) not in reserved_ids:
                 self.posting_db.remove_transaction(entry)
 
         old_entry_ids = set(id(x) for x in old_entries)
         self.uncleared_postings = [
             x for x in self.uncleared_postings if id(x[0]) not in old_entry_ids
         ]
-        for import_result in candidate.used_import_results:
-            if isinstance(import_result, Transaction):
-                if id(import_result) in self.pending_transaction_ids:
-                    self.pending_transaction_ids.remove(id(import_result))
-                    self.posting_db.remove_transaction(import_result)
+        # Matching can consume a transaction other than a group's first entry.
+        for entry in candidate.used_import_results:
+            if isinstance(entry, Transaction) and id(entry) in self.pending_transaction_ids:
+                self.pending_transaction_ids.remove(id(entry))
+                self.posting_db.remove_transaction(entry)
+        for pending in consumed_pending:
+            for entry in pending.entries:
+                if (isinstance(entry, Transaction)
+                        and id(entry) in self.pending_transaction_ids
+                        and id(pending) in used_import_result_ids):
+                    self.pending_transaction_ids.remove(id(entry))
+                    self.posting_db.remove_transaction(entry)
+            self._pending_entry_originals.pop(id(pending), None)
 
         self._add_uncleared_postings_from(new_entries)
         self.uncleared_postings.sort(key=lambda x: x[0].date)
@@ -923,13 +1214,7 @@ class LoadedReconciler(object):
 
         self._extract_training_examples(new_entries)
 
-        used_import_result_ids = frozenset(
-            map(id, candidate.used_import_results))
-        self.pending_data = [
-            e for e in self.pending_data
-            if id(e) not in used_import_result_ids and
-            id(e.entries[0]) not in used_import_result_ids
-        ]
+        self.pending_data = remaining_pending
         return AcceptCandidateResult(
             new_entries=new_entries + result.new_ignored_entries,
             modified_filenames=staged_changes.get_modified_filenames(),
