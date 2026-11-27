@@ -8,7 +8,7 @@ from ..source import SourceResults
 import beancount_import.source.boa_creditcard as boa_creditcard
 from beancount_import.journal_editor import JournalEditor
 from beancount.core.amount import Amount
-from beancount.core.data import Posting
+from beancount.core.data import Posting, Transaction
 from beancount.core.number import D
 
 
@@ -121,3 +121,36 @@ def test_boa_creditcard_source_clears_only_imported_postings():
     assert source.is_posting_cleared(posting({'date': None, 'reference': 'REF-A', 'source_desc': 'X'}))
     assert not source.is_posting_cleared(posting({'filename': 'journal.beancount', 'lineno': 1}))
     assert not source.is_posting_cleared(posting(None))
+
+
+@pytest.mark.parametrize('text, expected', [
+    # Store number and repeated city are dropped; the state is split off.
+    ('THE HOME DEPOT #4723 REDMOND WA', ('the home depot redmond', 'wa')),
+    ('YGF MALATANG BELLEVUE BELLEVUE WA', ('ygf malatang bellevue', 'wa')),
+    # Payment-processor prefixes precede the merchant name.
+    ('TST*YAN TEA Seattle WA', ('yan tea seattle', 'wa')),
+    ('SQ *SOMISOMI Bellevue WA', ('somisomi bellevue', 'wa')),
+    # Per-transaction order ids and phone numbers are dropped.
+    ('AMAZON MKTPL*BY1WW5N63 Amzn.com/billWA', ('amazon mktpl amzn.com billwa', '')),
+    ('PARK STEVENS PASS HONK 303-2963870 CO', ('park stevens pass honk', 'co')),
+    # Payees of OFX-era journal entries.
+    ('STMTTRN - COCOTREECHEF 131-27305592 WA', ('cocotreechef', 'wa')),
+    ('STMTTRN - SQ *WASHINGTON ASBESTO Kirkland - 24692165038101836129680; 08999; ;',
+     ('washington asbesto kirkland', '')),
+])
+def test_split_description(text, expected):
+    assert boa_creditcard.split_description(text) == expected
+
+
+def test_example_features_prefer_source_desc_and_fall_back_to_payee():
+    source = boa_creditcard.load(
+        {'transaction_csv_filenames': [], 'account': 'Liabilities:Credit-Card:BOA:0000'},
+        log_status=lambda s: None)
+    posting = Posting('Liabilities:Credit-Card:BOA:0000', Amount(D('-16.54'), 'USD'), None, None, None,
+                      {'source_desc': 'THE HOME DEPOT #4723 REDMOND WA', 'reference': 'R'})
+    txn = Transaction({}, None, '*', 'Home Depot', 'paint', frozenset(), frozenset(), [posting])
+    assert source.get_example_key_value_pairs(txn, posting) == {
+        'merchant': 'the home depot redmond', 'state': 'wa'}
+    txn = txn._replace(payee='STMTTRN - COCOTREECHEF 131-27305592 WA')
+    assert source.get_example_key_value_pairs(txn, posting._replace(meta={})) == {
+        'merchant': 'cocotreechef', 'state': 'wa'}

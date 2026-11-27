@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import csv
 import os
-from typing import Sequence, List, Dict
+import re
+from typing import Sequence, List, Dict, Tuple
 
 from beancount_import.source import Source, ImportResult, SourceResults
 from beancount_import.source import SourceSpec
@@ -22,6 +23,42 @@ from beancount.core.number import D
 from ..matching import FIXME_ACCOUNT
 
 from dateutil.parser import parse
+
+# OFX-era journal entries prefix the payee with the transaction type.
+_OFX_TYPE_PREFIX = 'STMTTRN - '
+# BOA descriptions end with a two-letter state/province code: "NAME CITY WA".
+_STATE_SUFFIX_RE = re.compile(r'\s+([A-Z]{2})$')
+_WORD_SPLIT_RE = re.compile(r'[\s#/,;*]+')
+# Payment processors whose prefix ("TST*YAN TEA") precedes the merchant name.
+_PROCESSOR_PREFIXES = frozenset(
+    ['tst', 'sq', 'fsp', 'sp', 'py', 'dd', 'pp', 'paypal', 'pos', 'ic', 'bt', 'sumup', 'toast'])
+
+
+def split_description(text: str) -> Tuple[str, str]:
+    """Splits a BOA description into (merchant words, lower-case state code).
+
+    Words containing digits (store numbers, phone numbers, order ids) and
+    repeated words (the city often appears twice) are dropped, as is a leading
+    payment-processor prefix, so that every visit to a merchant yields the same
+    merchant string.
+    """
+    text = text.strip()
+    if text.startswith(_OFX_TYPE_PREFIX):
+        text = text[len(_OFX_TYPE_PREFIX):]
+    state = ''
+    m = _STATE_SUFFIX_RE.search(text)
+    if m:
+        state = m.group(1).lower()
+        text = text[:m.start()]
+    words: List[str] = []
+    for word in _WORD_SPLIT_RE.split(text.lower()):
+        word = word.strip("-.'")
+        if not word or any(c.isdigit() for c in word) or word in words:
+            continue
+        words.append(word)
+    while len(words) > 1 and words[0] in _PROCESSOR_PREFIXES:
+        words.pop(0)
+    return ' '.join(words), state
 
 
 def load(spec: SourceSpec, log_status):
@@ -168,20 +205,17 @@ class BoaCreditCardSource(Source):
         return posting.meta is not None and 'reference' in posting.meta
 
     def get_example_key_value_pairs(self, transaction: Transaction, posting: Posting) -> Dict[str, str]:
-        """Extract training features for auto-categorization.
+        """Training features: the normalized merchant and the state code.
 
-        This enables the training system to match BOA transactions against:
-        - Manually entered transactions with payee fields
-        - Previously categorized BOA transactions
-        - Transactions from other sources with similar descriptions
+        Uses the CSV description (`source_desc`), falling back to the payee
+        for journal entries imported before this source existed.  Only the
+        classifier sees these values; the journal text is unchanged.
         """
+        text = (posting.meta or {}).get('source_desc') or transaction.payee or ''
+        merchant, state = split_description(text)
         result = dict()
-        # Extract transaction-level fields
-        result['desc'] = transaction.narration if transaction.narration else ''
-        result['payee'] = transaction.payee if transaction.payee else ''
-        # Extract posting metadata (merchant/payee description from CSV)
-        if posting.meta:
-            source_desc = posting.meta.get('source_desc', '')
-            if source_desc:
-                result['source_desc'] = source_desc
+        if merchant:
+            result['merchant'] = merchant
+        if state:
+            result['state'] = state
         return result
