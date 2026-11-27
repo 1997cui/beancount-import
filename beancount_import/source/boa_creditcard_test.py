@@ -5,12 +5,12 @@ import pytest
 pytest.importorskip('beancount')
 
 from ..source import SourceResults
-import beancount_import.source.bao_creditcard as bao
+import beancount_import.source.boa_creditcard as boa_creditcard
 from beancount_import.journal_editor import JournalEditor
 from beancount.core.number import D
 
 
-def test_bao_creditcard_source_dedup(tmp_path):
+def test_boa_creditcard_source_dedup(tmp_path):
     # Use realistic BOA CSV headers (Posted Date, Reference Number, Payee, Address, Amount)
     csv_content = """Posted Date,Reference Number,Payee,Address,Amount
 12/13/2025,24801975347580272595791,"TOUS LES JOURS REDMOND REDMOND WA","REDMOND       WA ",-4.25
@@ -32,7 +32,7 @@ def test_bao_creditcard_source_dedup(tmp_path):
     editor = JournalEditor(str(journal_file))
     assert editor.errors == []
 
-    source = bao.load(spec, log_status=lambda s: None)
+    source = boa_creditcard.load(spec, log_status=lambda s: None)
     results = SourceResults()
     source.prepare(editor, results)
 
@@ -65,7 +65,7 @@ def test_bao_creditcard_source_dedup(tmp_path):
     assert refs == {'24801975347580272595791', '24692165347106055830641'}
 
 
-def test_bao_creditcard_source_skips_existing_journal_reference(tmp_path):
+def test_boa_creditcard_source_skips_existing_journal_reference(tmp_path):
     csv_content = """Posted Date,Reference Number,Payee,Address,Amount
 01/01/2025,REF-A,"COCOTREECHEF","WA",-18.74
 01/02/2025,REF-B,"DOUGH SAVOR","WA",-12.11
@@ -95,7 +95,7 @@ def test_bao_creditcard_source_skips_existing_journal_reference(tmp_path):
     editor = JournalEditor(str(journal_file))
     assert editor.errors == []
 
-    source = bao.load(spec, log_status=lambda s: None)
+    source = boa_creditcard.load(spec, log_status=lambda s: None)
     results = SourceResults()
     source.prepare(editor, results)
 

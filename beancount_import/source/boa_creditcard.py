@@ -1,4 +1,4 @@
-"""Bao credit-card CSV transaction source for beancount-import.
+"""BOA credit-card CSV transaction source for beancount-import.
 
 This source reads Bank-of-America credit card CSV files (like
 `currentTransaction_####.csv`) and produces ImportResult entries. It uses the
@@ -25,10 +25,10 @@ from dateutil.parser import parse
 
 
 def load(spec: SourceSpec, log_status):
-    return BaoCreditCardSource(log_status=log_status, **spec)
+    return BoaCreditCardSource(log_status=log_status, **spec)
 
 
-class BaoCreditCardSource(Source):
+class BoaCreditCardSource(Source):
     def __init__(self, log_status, transaction_csv_filenames: Sequence[str], account: str, **kwargs):
         super().__init__(log_status=log_status, **kwargs)
         self.transaction_csv_filenames = list(transaction_csv_filenames)
@@ -36,7 +36,7 @@ class BaoCreditCardSource(Source):
 
     @property
     def name(self) -> str:
-        return 'bao_creditcard'
+        return 'boa_creditcard'
 
     def prepare(self, journal, results: SourceResults) -> None:
         results.add_account(self.account)
