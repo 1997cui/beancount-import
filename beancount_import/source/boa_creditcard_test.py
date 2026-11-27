@@ -7,6 +7,8 @@ pytest.importorskip('beancount')
 from ..source import SourceResults
 import beancount_import.source.boa_creditcard as boa_creditcard
 from beancount_import.journal_editor import JournalEditor
+from beancount.core.amount import Amount
+from beancount.core.data import Posting
 from beancount.core.number import D
 
 
@@ -105,3 +107,17 @@ def test_boa_creditcard_source_skips_existing_journal_reference(tmp_path):
     assert boa_posting.meta['reference'] == 'REF-B'
     # amount should be quantized to two decimals
     assert boa_posting.units.number == boa_posting.units.number.quantize(D('0.01'))
+
+
+def test_boa_creditcard_source_clears_only_imported_postings():
+    source = boa_creditcard.load(
+        {'transaction_csv_filenames': [], 'account': 'Liabilities:Credit-Card:BOA:0000'},
+        log_status=lambda s: None)
+    units = Amount(D('-18.74'), 'USD')
+
+    def posting(meta):
+        return Posting('Liabilities:Credit-Card:BOA:0000', units, None, None, None, meta)
+
+    assert source.is_posting_cleared(posting({'date': None, 'reference': 'REF-A', 'source_desc': 'X'}))
+    assert not source.is_posting_cleared(posting({'filename': 'journal.beancount', 'lineno': 1}))
+    assert not source.is_posting_cleared(posting(None))

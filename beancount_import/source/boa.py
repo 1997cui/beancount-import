@@ -154,5 +154,5 @@ class BOASource(Source):
                     results.add_pending_entry(ImportResult(date=txn.date, entries=[txn], info={'filename': csv_filename}))
 
     def is_posting_cleared(self, posting):
-        # BOA CSVs only indicate transaction date; no extra clearing info here
-        return False
+        # Postings imported by this source carry the CSV `reference`.
+        return posting.meta is not None and 'reference' in posting.meta
